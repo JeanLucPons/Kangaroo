@@ -23,6 +23,7 @@
 #ifdef WIN64
 #include <windows.h>
 #endif
+#include <cstdint>
 
 class Timer {
 
