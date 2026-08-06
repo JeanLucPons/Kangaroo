@@ -12,3 +12,20 @@ CMakeLists.txt
 kangaroo
 cmake-build-debug/
 *.prf
+
+# Windows MSVC/nvcc build output (build_cpu.bat / build_gpu.bat)
+objgpu/
+*.obj
+*.exe
+
+# run artifacts
+*.kcp
+*.log
+
+# CUDA runtime staged next to the binary by build_gpu.bat
+cudart64_*.dll
+
+# kangaroo backup files written by -wss
+kang
+kang.tmp
+*.tmp

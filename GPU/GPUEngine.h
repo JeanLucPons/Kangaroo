@@ -22,14 +22,18 @@
 #include "../Constants.h"
 #include "../SECPK1/SECP256k1.h"
 
+// Words per kangaroo in device memory: px[4] + py[4] + dist[DIST_WORDS]
+// (+ lastJump). DIST_WORDS is 2 by default (126bit distance, 125bit interval
+// cap) and 4 with WIDE_DIST.
 #ifdef USE_SYMMETRY
-#define KSIZE 11
+#define KSIZE (9 + DIST_WORDS)
 #else
-#define KSIZE 10
+#define KSIZE (8 + DIST_WORDS)
 #endif
 
-#define ITEM_SIZE   56
-#define ITEM_SIZE32 (ITEM_SIZE/4)
+// x[8] + d[2*DIST_WORDS] + kIdx[2], in uint32
+#define ITEM_SIZE32 (8 + 2*DIST_WORDS + 2)
+#define ITEM_SIZE   (ITEM_SIZE32*4)
 
 typedef struct {
   Int x;

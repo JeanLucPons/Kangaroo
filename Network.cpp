@@ -44,7 +44,14 @@ static SOCKET serverSock = 0;
 
 #define SERVER_VERSION 3
 
+// The protocol magic depends on the distance width: a WIDE_DIST build sends
+// 56-byte DPs and 32-byte kangaroo blocks, a default build 40 and 16. A
+// mismatched peer must fail the handshake rather than misparse every packet.
+#ifdef WIDE_DIST
+#define SERVER_HEADER 0x67DEDDD1
+#else
 #define SERVER_HEADER 0x67DEDDC1
+#endif
 
 #define KANG_PER_BLOCK 2048
 
@@ -336,7 +343,7 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
       uint64_t nbKangaroo = 0;
       uint32_t strSize;
       char fileName[256];
-      int128_t* KBuff;
+      dist_t* KBuff;
       uint32_t nbK;
       uint32_t header = HEADKS;
       uint32_t version = 0;
@@ -378,7 +385,7 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
       PUT("nbKangaroo",p->clientSock,&nbKangaroo,sizeof(uint64_t),ntimeout);
 
       checkSum.SetInt32(0);
-      KBuff = (int128_t*)malloc(KANG_PER_BLOCK * sizeof(int128_t));
+      KBuff = (dist_t*)malloc(KANG_PER_BLOCK * sizeof(dist_t));
 
       while(nbKangaroo > 0) {
 
@@ -389,15 +396,15 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
         }
 
         for(uint32_t k = 0; k < nbK; k++) {
-          ::fread(&KBuff[k],16,1,f);
+          ::fread(&KBuff[k],sizeof(dist_t),1,f);
           // Checksum
           K.SetInt32(0);
-          K.bits64[1] = KBuff[k].i64[1];
-          K.bits64[0] = KBuff[k].i64[0];
+          for(int w = 0; w < DIST_WORDS; w++)
+            K.bits64[w] = KBuff[k].i64[w];
           checkSum.Add(&K);
         }
 
-        PUTFREE("packet",p->clientSock,KBuff,nbK * 16,ntimeout,KBuff);
+        PUTFREE("packet",p->clientSock,KBuff,nbK * (8*DIST_WORDS),ntimeout,KBuff);
 
         nbKangaroo -= nbK;
 
@@ -405,6 +412,9 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
 
       free(KBuff);
 
+      // checksum is defined mod 2^256: only 32 bytes go on the wire, and the
+      // distance flags at b254/b255 make a herd overflow past 256 bits.
+      checkSum.bits64[4] = 0;
       PUT("checkSum",p->clientSock,checkSum.bits64,32,ntimeout);
 
       ::fclose(f);
@@ -422,7 +432,7 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
       uint32_t fileNameSize;
       char fileNameTmp[264];
       char fileName[256];
-      int128_t *KBuff;
+      dist_t *KBuff;
       uint32_t nbK;
       uint32_t header = HEADKS;
       uint32_t version = 0;
@@ -459,7 +469,7 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
 
       checkSum.SetInt32(0);
 
-      KBuff = (int128_t *)malloc(KANG_PER_BLOCK*sizeof(int128_t));
+      KBuff = (dist_t *)malloc(KANG_PER_BLOCK*sizeof(dist_t));
 
       while(nbKangaroo>0) {
 
@@ -469,14 +479,14 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
           nbK = (uint32_t)nbKangaroo;
         }
 
-        GETFREE("packet",p->clientSock,KBuff,nbK * 16,ntimeout,KBuff);
+        GETFREE("packet",p->clientSock,KBuff,nbK * (8*DIST_WORDS),ntimeout,KBuff);
 
         for(uint32_t k = 0; k < nbK; k++) {
-          ::fwrite(&KBuff[k],16,1,f);
+          ::fwrite(&KBuff[k],sizeof(dist_t),1,f);
           // Checksum
           K.SetInt32(0);
-          K.bits64[1] = KBuff[k].i64[1];
-          K.bits64[0] = KBuff[k].i64[0];
+          for(int w = 0; w < DIST_WORDS; w++)
+            K.bits64[w] = KBuff[k].i64[w];
           checkSum.Add(&K);
         }
 
@@ -490,6 +500,9 @@ bool Kangaroo::HandleRequest(TH_PARAM *p) {
       K.SetInt32(0);
       GET("checksum",p->clientSock,K.bits64,32,ntimeout);
 
+      // checksum is defined mod 2^256: only 32 bytes go on the wire, and the
+      // distance flags at b254/b255 make a herd overflow past 256 bits.
+      checkSum.bits64[4] = 0;
       if(!K.IsEqual(&checkSum)) {
         ::printf("\nWarning, Kangaroo backup wrong checksum %s\n",fileName);
       } else {
@@ -696,7 +709,7 @@ void Kangaroo::RunServer() {
   }
   SetDP(initDPSize);
 
-  if(sizeof(DP) != 40) {
+  if(sizeof(DP) != (int)(8 + 16 + (8*DIST_WORDS))) {
     ::printf("Error: Invalid DP size struct\n");
     exit(-1);
   }
@@ -980,14 +993,14 @@ void Kangaroo::WaitForServer() {
 }
 
 // Get Kangaroo from server
-bool Kangaroo::GetKangaroosFromServer(std::string& fileName,std::vector<int128_t>& kangs) {
+bool Kangaroo::GetKangaroosFromServer(std::string& fileName,std::vector<dist_t>& kangs) {
 
   int nbRead;
   int nbWrite;
   uint32_t fileNameSize = (uint32_t)fileName.length();
   uint64_t nbKangaroo = 0;
   uint32_t nbK;
-  int128_t* KBuff;
+  dist_t* KBuff;
   Int checkSum;
 
   WaitForServer();
@@ -1011,7 +1024,7 @@ bool Kangaroo::GetKangaroosFromServer(std::string& fileName,std::vector<int128_t
     uint64_t point = (nbKangaroo / KANG_PER_BLOCK) / 32;
     uint64_t pointPrint = 0;
 
-    KBuff = (int128_t*)malloc(KANG_PER_BLOCK * sizeof(int128_t));
+    KBuff = (dist_t*)malloc(KANG_PER_BLOCK * sizeof(dist_t));
     kangs.reserve(nbKangaroo);
 
     checkSum.SetInt32(0);
@@ -1029,15 +1042,15 @@ bool Kangaroo::GetKangaroosFromServer(std::string& fileName,std::vector<int128_t
         nbK = (uint32_t)nbKangaroo;
       }
 
-      GETFREE("packet",serverConn,KBuff,nbK * 16,ntimeout,KBuff);
+      GETFREE("packet",serverConn,KBuff,nbK * (8*DIST_WORDS),ntimeout,KBuff);
 
       for(uint32_t k = 0; k < nbK; k++) {
         kangs.push_back(KBuff[k]);
         // Checksum
         Int K;
         K.SetInt32(0);
-        K.bits64[1] = KBuff[k].i64[1];
-        K.bits64[0] = KBuff[k].i64[0];
+        for(int w = 0; w < DIST_WORDS; w++)
+          K.bits64[w] = KBuff[k].i64[w];
         checkSum.Add(&K);
       }
 
@@ -1051,6 +1064,9 @@ bool Kangaroo::GetKangaroosFromServer(std::string& fileName,std::vector<int128_t
     K.SetInt32(0);
     GET("checksum",serverConn,K.bits64,32,ntimeout);
 
+    // checksum is defined mod 2^256: only 32 bytes go on the wire, and the
+    // distance flags at b254/b255 make a herd overflow past 256 bits.
+    checkSum.bits64[4] = 0;
     if(!K.IsEqual(&checkSum)) {
       ::printf("\nWarning, Kangaroo backup wrong checksum %s\n",fileName.c_str());
       return false;
@@ -1064,14 +1080,14 @@ bool Kangaroo::GetKangaroosFromServer(std::string& fileName,std::vector<int128_t
 }
 
 // Send Kangaroo to Server
-bool Kangaroo::SendKangaroosToServer(std::string& fileName,std::vector<int128_t>& kangs) {
+bool Kangaroo::SendKangaroosToServer(std::string& fileName,std::vector<dist_t>& kangs) {
 
   int nbWrite;
   uint32_t fileNameSize = (uint32_t)fileName.length();
   uint64_t nbKangaroo = kangs.size();
   uint64_t pos;
   uint32_t nbK;
-  int128_t *KBuff;
+  dist_t *KBuff;
   Int checkSum;
 
   WaitForServer();
@@ -1088,7 +1104,7 @@ bool Kangaroo::SendKangaroosToServer(std::string& fileName,std::vector<int128_t>
     PUT("fileName",serverConn,fileName.c_str(),fileNameSize,ntimeout);
     PUT("nbKangaroo",serverConn,&nbKangaroo,sizeof(uint64_t),ntimeout);
 
-    KBuff = (int128_t*)malloc(KANG_PER_BLOCK * sizeof(int128_t));
+    KBuff = (dist_t*)malloc(KANG_PER_BLOCK * sizeof(dist_t));
 
     checkSum.SetInt32(0);
     pos = 0;
@@ -1107,17 +1123,17 @@ bool Kangaroo::SendKangaroosToServer(std::string& fileName,std::vector<int128_t>
       }
 
       for(uint32_t k = 0; k < nbK; k++) {
-        memcpy(&KBuff[k],&kangs[pos],16);
+        memcpy(&KBuff[k],&kangs[pos],sizeof(dist_t));
         pos++;
         // Checksum
         Int K;
         K.SetInt32(0);
-        K.bits64[1] = KBuff[k].i64[1];
-        K.bits64[0] = KBuff[k].i64[0];
+        for(int w = 0; w < DIST_WORDS; w++)
+          K.bits64[w] = KBuff[k].i64[w];
         checkSum.Add(&K);
       }
 
-      PUTFREE("packet",serverConn,KBuff,nbK * 16,ntimeout,KBuff);
+      PUTFREE("packet",serverConn,KBuff,nbK * (8*DIST_WORDS),ntimeout,KBuff);
 
       nbKangaroo -= nbK;
 
@@ -1125,6 +1141,9 @@ bool Kangaroo::SendKangaroosToServer(std::string& fileName,std::vector<int128_t>
 
     free(KBuff);
 
+    // checksum is defined mod 2^256: only 32 bytes go on the wire, and the
+    // distance flags at b254/b255 make a herd overflow past 256 bits.
+    checkSum.bits64[4] = 0;
     PUT("checksum",serverConn,checkSum.bits64,32,ntimeout);
 
   }
@@ -1154,7 +1173,7 @@ bool Kangaroo::SendToServer(std::vector<ITEM> &dps,uint32_t threadId,uint32_t gp
     for(uint32_t i = 0; i<nbDP; i++) {
 
       int128_t X;
-      int128_t D;
+      dist_t D;
       uint64_t h;
       HashTable::Convert(&dps[i].x,&dps[i].d,dps[i].kIdx % 2,&h,&X,&D);
 
@@ -1162,8 +1181,8 @@ bool Kangaroo::SendToServer(std::vector<ITEM> &dps,uint32_t threadId,uint32_t gp
       dp[i].h = (uint32_t)h;
       dp[i].x.i64[0] = X.i64[0];
       dp[i].x.i64[1] = X.i64[1];
-      dp[i].d.i64[0] = D.i64[0];
-      dp[i].d.i64[1] = D.i64[1];
+      for(int w = 0; w < DIST_WORDS; w++)
+        dp[i].d.i64[w] = D.i64[w];
 
     }
 

@@ -48,7 +48,7 @@
 #define MADDS(r,a,b,c) asm volatile ("madc.hi.s64 %0, %1, %2, %3;" : "=l"(r) : "l"(a), "l"(b), "l"(c));
 
 // Jump distance
-__device__ __constant__ uint64_t jD[NB_JUMP][2];
+__device__ __constant__ uint64_t jD[NB_JUMP][DIST_WORDS];
 // jump points
 __device__ __constant__ uint64_t jPx[NB_JUMP][4];
 __device__ __constant__ uint64_t jPy[NB_JUMP][4];
@@ -122,6 +122,24 @@ __device__ __constant__ uint64_t _O[] = { 0xBFD25E8CD0364141ULL,0xBAAEDCE6AF48A0
 
 // ---------------------------------------------------------------------------------------
 
+// 256bit accumulate, for the kangaroo travelled distance. Carry has to run
+// through all four words -- truncating at 128 bits is what capped the search
+// interval at 125 bits and silently corrupted the recovered key beyond it.
+#define Add256(r,a) { \
+  UADDO1((r)[0], (a)[0]); \
+  UADDC1((r)[1], (a)[1]); \
+  UADDC1((r)[2], (a)[2]); \
+  UADD1((r)[3], (a)[3]);}
+
+// Distance accumulate at whichever width is compiled in.
+#if DIST_WORDS == 4
+#define AddDist(r,a) Add256(r,a)
+#else
+#define AddDist(r,a) Add128(r,a)
+#endif
+
+// ---------------------------------------------------------------------------------------
+
 #define Neg(r) {\
 USUBO(r[0],0ULL,r[0]); \
 USUBC(r[1],0ULL,r[1]); \
@@ -170,6 +188,16 @@ USUB(r[4],0ULL,r[4]); }
 
 // ---------------------------------------------------------------------------------------
 
+#if DIST_WORDS == 4
+#define DP_EXTRA_DIST_WORDS(d) \
+out[pos*ITEM_SIZE32 + 13] = ((uint32_t *)d)[4]; \
+out[pos*ITEM_SIZE32 + 14] = ((uint32_t *)d)[5]; \
+out[pos*ITEM_SIZE32 + 15] = ((uint32_t *)d)[6]; \
+out[pos*ITEM_SIZE32 + 16] = ((uint32_t *)d)[7];
+#else
+#define DP_EXTRA_DIST_WORDS(d)
+#endif
+
 #define OutputDP(x,d,idx) {\
 out[pos*ITEM_SIZE32 + 1] = ((uint32_t *)x)[0]; \
 out[pos*ITEM_SIZE32 + 2] = ((uint32_t *)x)[1]; \
@@ -183,16 +211,17 @@ out[pos*ITEM_SIZE32 + 9] = ((uint32_t *)d)[0]; \
 out[pos*ITEM_SIZE32 + 10] = ((uint32_t *)d)[1]; \
 out[pos*ITEM_SIZE32 + 11] = ((uint32_t *)d)[2]; \
 out[pos*ITEM_SIZE32 + 12] = ((uint32_t *)d)[3]; \
-out[pos*ITEM_SIZE32 + 13] = ((uint32_t *)idx)[0]; \
-out[pos*ITEM_SIZE32 + 14] = ((uint32_t *)idx)[1]; \
+DP_EXTRA_DIST_WORDS(d) \
+out[pos*ITEM_SIZE32 + 2*DIST_WORDS + 9] = ((uint32_t *)idx)[0]; \
+out[pos*ITEM_SIZE32 + 2*DIST_WORDS + 10] = ((uint32_t *)idx)[1]; \
 }
 
 // ---------------------------------------------------------------------------------------
 
 #ifdef USE_SYMMETRY
-__device__ void LoadKangaroos(uint64_t *a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][2],uint64_t *jumps) {
+__device__ void LoadKangaroos(uint64_t *a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][DIST_WORDS],uint64_t *jumps) {
 #else
-__device__ void LoadKangaroos(uint64_t * a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][2]) {
+__device__ void LoadKangaroos(uint64_t * a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][DIST_WORDS]) {
 #endif
 
   __syncthreads();
@@ -216,15 +245,19 @@ __device__ void LoadKangaroos(uint64_t * a,uint64_t px[GPU_GRP_SIZE][4],uint64_t
 
     d64[0] = (a)[IDX + 8 * blockDim.x + stride];
     d64[1] = (a)[IDX + 9 * blockDim.x + stride];
+#if DIST_WORDS == 4
+    d64[2] = (a)[IDX + 10 * blockDim.x + stride];
+    d64[3] = (a)[IDX + 11 * blockDim.x + stride];
+#endif
 
 #ifdef USE_SYMMETRY
-    jumps[g] = (a)[IDX + 10 * blockDim.x + stride];
+    jumps[g] = (a)[IDX + (8 + DIST_WORDS) * blockDim.x + stride];
 #endif
   }
 
 }
 
-__device__ void LoadDists(uint64_t* a,uint64_t dist[GPU_GRP_SIZE][2]) {
+__device__ void LoadDists(uint64_t* a,uint64_t dist[GPU_GRP_SIZE][DIST_WORDS]) {
 
   __syncthreads();
 
@@ -235,6 +268,10 @@ __device__ void LoadDists(uint64_t* a,uint64_t dist[GPU_GRP_SIZE][2]) {
 
     d64[0] = (a)[IDX + 8 * blockDim.x + stride];
     d64[1] = (a)[IDX + 9 * blockDim.x + stride];
+#if DIST_WORDS == 4
+    d64[2] = (a)[IDX + 10 * blockDim.x + stride];
+    d64[3] = (a)[IDX + 11 * blockDim.x + stride];
+#endif
 
   }
 
@@ -271,9 +308,9 @@ __device__ void LoadKangaroo(uint64_t* a,uint32_t stride,uint64_t px[4]) {
 // ---------------------------------------------------------------------------------------
 
 #ifdef USE_SYMMETRY
-__device__ void StoreKangaroos(uint64_t *a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][2],uint64_t *jumps) {
+__device__ void StoreKangaroos(uint64_t *a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][DIST_WORDS],uint64_t *jumps) {
 #else
-__device__ void StoreKangaroos(uint64_t * a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][2]) {
+__device__ void StoreKangaroos(uint64_t * a,uint64_t px[GPU_GRP_SIZE][4],uint64_t py[GPU_GRP_SIZE][4],uint64_t dist[GPU_GRP_SIZE][DIST_WORDS]) {
 #endif
 
   __syncthreads();
@@ -296,9 +333,13 @@ __device__ void StoreKangaroos(uint64_t * a,uint64_t px[GPU_GRP_SIZE][4],uint64_
 
     (a)[IDX + 8 * blockDim.x + stride] = d64[0];
     (a)[IDX + 9 * blockDim.x + stride] = d64[1];
+#if DIST_WORDS == 4
+    (a)[IDX + 10 * blockDim.x + stride] = d64[2];
+    (a)[IDX + 11 * blockDim.x + stride] = d64[3];
+#endif
 
 #ifdef USE_SYMMETRY
-    (a)[IDX + 10 * blockDim.x + stride] = jumps[g];
+    (a)[IDX + (8 + DIST_WORDS) * blockDim.x + stride] = jumps[g];
 #endif
   }
 
@@ -321,7 +362,7 @@ __device__ void StoreKangaroo(uint64_t* a,uint32_t stride,uint64_t px[4],uint64_
 
 }
 
-__device__ void StoreDists(uint64_t* a,uint64_t dist[GPU_GRP_SIZE][2]) {
+__device__ void StoreDists(uint64_t* a,uint64_t dist[GPU_GRP_SIZE][DIST_WORDS]) {
 
   __syncthreads();
 
@@ -331,6 +372,10 @@ __device__ void StoreDists(uint64_t* a,uint64_t dist[GPU_GRP_SIZE][2]) {
 
     (a)[IDX + 8 * blockDim.x + stride] = d64[0];
     (a)[IDX + 9 * blockDim.x + stride] = d64[1];
+#if DIST_WORDS == 4
+    (a)[IDX + 10 * blockDim.x + stride] = d64[2];
+    (a)[IDX + 11 * blockDim.x + stride] = d64[3];
+#endif
 
   }
 
